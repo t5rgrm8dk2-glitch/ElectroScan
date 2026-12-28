@@ -31,6 +31,9 @@ label{display:block;font-size:13px;color:var(--mut);margin:10px 0 0}input,select
 .overlay{position:fixed;inset:0;background:#0008;display:grid;place-items:center;z-index:20;padding:16px}.modal{background:var(--card);border-radius:16px;padding:18px;max-width:440px;width:100%;max-height:90vh;overflow:auto}.modal h3{margin:0 0 8px}.mbtns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .toast{position:fixed;left:50%;bottom:90px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:10px 16px;border-radius:12px;z-index:30;max-width:90vw;font-size:14px}.toast.ok{background:var(--ok);color:#fff}.toast.warn{background:var(--warn);color:#fff}
 .tbl{overflow:auto}table{border-collapse:collapse;width:100%;font-size:13px}th,td{padding:5px 8px;border-bottom:1px solid var(--line);text-align:left}details{margin-top:8px}summary{cursor:pointer;color:var(--pri)}
+.ciclo{display:inline-block;background:var(--pri);color:#fff;font-weight:700;border-radius:8px;padding:2px 10px}.fc{display:flex;gap:10px}.fc>div{flex:1;border:2px solid var(--line);border-radius:12px;padding:10px;text-align:center}.fc>div.hl{border-color:var(--pri)}.fc span{display:block;font-size:12px;color:var(--mut)}.fc b{font-size:28px}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:10px}.seg .btn{margin:0;width:100%;font-size:14px}.seg .btn.on{background:var(--pri);border-color:var(--pri);color:#fff}
+.est{border:2px solid var(--line);border-radius:12px;padding:12px;margin:8px 0}.est.ok{border-color:var(--ok)}.est.bad{border-color:var(--warn)}.est .big{display:block}.est h3{margin:0;font-size:13px;color:var(--mut)}
 [hidden]{display:none!important}
 </style></head>
 <body><div id="app">Cargando…</div>
@@ -288,6 +291,29 @@ const THUMB_BOX = { w: 200, h: 150 }; // tamaño visible en Excel (px)
 async function thumbInfo(blob, key) { const bmp = await loadBitmap(blob); const k = Math.min(THUMB_BOX.w / bmp.width, THUMB_BOX.h / bmp.height, 1); return { key, bytes: new Uint8Array(await blob.arrayBuffer()), w: Math.round(bmp.width * k), h: Math.round(bmp.height * k) }; }
 
 /* ---------- Importación del Excel original ---------- */
+const normHead = v => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[¿?:.]/g, '').replace(/\s+/g, ' ').trim().toUpperCase();
+const NEW_COLS = {
+  factor: ['FACTOR', 'FACTOR DE MEDIDA', 'FACTOR DE MEDICION', 'FACTOR DE MULTIPLICACION', 'FACTOR MULTIPLICADOR'],
+  ciclo: ['CICLO', 'CICLO DE FACTURACION', 'CICLO DE LECTURA'],
+  agpe: ['AGPE', 'ES AGPE', 'USUARIO AGPE', 'EL USUARIO ES AGPE'],
+};
+const colLetter = i => XLSX_.colName(i);
+/* Ubica encabezados y columnas. Las columnas nuevas se buscan por nombre; si se insertaron en medio
+   de la plantilla, las columnas anteriores se corren y se compensa descontándolas. */
+function detectLayout(rows) {
+  let hdr = null;
+  for (const [n, r] of [...rows].sort((a, b) => a[0] - b[0])) { const h = Object.values(r).map(normHead); if (h.includes('USUARIO') && h.includes('NOMBRE')) { hdr = n; break; } }
+  if (!hdr) return { hdr: null };
+  const found = {};
+  for (const rowN of [hdr, hdr - 1]) for (const [i, v] of Object.entries(rows.get(rowN) || {})) for (const k in NEW_COLS) if (found[k] === undefined && NEW_COLS[k].includes(normHead(v))) found[k] = +i;
+  const extra = new Set(Object.values(found)); const head = rows.get(hdr);
+  const raw = i => i;
+  const compact = i => { let n = -1, j = -1; while (n < i) { j++; if (!extra.has(j)) n++; } return j; };
+  const score = m => (normDate(head[m(9)]) ? 3 : 0) + (normHead(head[m(3)]) === 'USUARIO' ? 2 : 0) + (normHead(head[m(4)]) === 'NOMBRE' ? 2 : 0) + (normHead(head[m(17)]).includes('MEDIDOR') ? 1 : 0) + (normHead(head[m(19)]).includes('MARCA') ? 1 : 0);
+  const a = score(raw), b = score(compact);
+  const differs = [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 16, 17, 18, 19, 20].some(i => compact(i) !== i);
+  return { hdr, found, map: b > a ? compact : raw, ambiguous: differs && a === b };
+}
 const txt = v => v === undefined || v === null ? '' : String(v).trim();
 function normDate(v) {
   if (v === undefined || v === null || v === '') return null;
@@ -311,9 +337,16 @@ async function parseOriginal(file) {
   const warnings = [], errors = [];
   if (!trafo.code) errors.push('Ficha!G9 (código del transformador) está vacío');
   const rows = book[sp]; const idx = c => c.charCodeAt(0) - 65; // columnas A..Z
-  const col = (r, L) => { const i = L.length === 1 ? idx(L) : (L.charCodeAt(0) - 64) * 26 + L.charCodeAt(1) - 65; return r[i]; };
-  // encabezado: fila cuyo campo D == USUARIO
-  let hdr = null; for (const [n, r] of rows) if (txt(col(r, 'D')).toUpperCase() === 'USUARIO' && txt(col(r, 'E')).toUpperCase() === 'NOMBRE') { hdr = n; break; }
+  let colMap = i => i;
+  const col = (r, L) => { const i = L.length === 1 ? idx(L) : (L.charCodeAt(0) - 64) * 26 + L.charCodeAt(1) - 65; return r[colMap(i)]; };
+  const layout = detectLayout(rows); const hdr = layout.hdr; const found = layout.found || {};
+  if (layout.map) colMap = layout.map;
+  if (hdr) {
+    if (normHead(col(rows.get(hdr), 'D')) !== 'USUARIO' || normHead(col(rows.get(hdr), 'E')) !== 'NOMBRE') errors.push('Las columnas USUARIO / NOMBRE no están en el orden esperado de la plantilla');
+    if (found.factor === undefined) warnings.push('La plantilla no incluye la columna FACTOR: no se calculará el estimado salvo que se registre el factor en terreno');
+    if (found.ciclo === undefined) warnings.push('La plantilla no incluye la columna CICLO');
+    if (layout.ambiguous) warnings.push('No fue posible confirmar la posición de las columnas tras agregar campos nuevos: revise medidor y marca en la vista previa antes de confirmar');
+  }
   if (!hdr) errors.push('No se encontró la fila de encabezados (USUARIO / NOMBRE) en "plantilla"');
   const fechaInicial = hdr ? normDate(col(rows.get(hdr), 'J')) : null;
   if (hdr && !fechaInicial) warnings.push('La columna de lectura anterior (J) no tiene una fecha en el encabezado: se mostrará SIN FECHA HISTÓRICA');
@@ -331,19 +364,27 @@ async function parseOriginal(file) {
       fechaInicial: fechaInicial, fila: n,
     };
     if (u.lecturaInicial === null) u.fechaInicial = null;
+    if (found.factor !== undefined) { const f = txt(r[found.factor]); u.factor = f === '' ? null : f.replace(',', '.'); if (u.factor !== null && !(Number(u.factor) > 0)) warnings.push(`Factor inválido "${f}" (usuario ${codigo}, fila ${n})`); }
+    if (found.ciclo !== undefined) u.ciclo = txt(r[found.ciclo]) || null;
+    if (found.agpe !== undefined) { const a = normHead(r[found.agpe]); u.agpe = ['SI', 'S', 'X'].includes(a) ? 'SI' : ['NO', 'N'].includes(a) ? 'NO' : null; if (a && !u.agpe) warnings.push(`Valor AGPE no reconocido "${a}" (usuario ${codigo})`); }
     const falt = ['nombre', 'medidor', 'marca'].filter(k => !u[k]); if (u.lecturaInicial === null) falt.push('lectura inicial');
+    for (const k of ['factor', 'ciclo']) if (found[k] !== undefined && !u[k]) falt.push(k);
     if (falt.length) incompletas.push({ codigo, fila: n, faltan: falt });
     if (seen.has(codigo)) { errors.push(`Usuario duplicado ${codigo} (filas ${seen.get(codigo)} y ${n})`); continue; }
     seen.set(codigo, n); users.push(u);
   }
   if (hdr && !users.length) errors.push('No se encontraron usuarios');
   const meds = new Map(); users.forEach(u => { if (u.medidor) { if (meds.has(u.medidor)) warnings.push(`Medidor ${u.medidor} repetido (usuarios ${meds.get(u.medidor)} y ${u.codigo})`); else meds.set(u.medidor, u.codigo); } });
-  return { trafo, users, incompletas, warnings, errors, hash: await sha256(buf), fileName: file.name, buf, hdrRow: hdr };
+  const columnas = Object.fromEntries(Object.entries(found).map(([k, i]) => [k, colLetter(i)]));
+  if (layout.map) { columnas.medidor = colLetter(colMap(17)); columnas.marca = colLetter(colMap(19)); }
+  return { trafo, users, incompletas, warnings, errors, columnas, hash: await sha256(buf), fileName: file.name, buf, hdrRow: hdr };
 }
 async function confirmImport(parsed) {
   const { trafo, users } = parsed; const now = nowLocal();
   const prev = await DB.get('trafos', trafo.code);
-  if (prev && prev.importaciones.some(i => i.hash === parsed.hash)) {
+  const tieneNuevos = u => 'factor' in u || 'ciclo' in u || 'agpe' in u;
+  const faltanEnGuardado = prev && users.some(tieneNuevos) && !prev.users.some(tieneNuevos); // importado con la versión anterior
+  if (prev && !faltanEnGuardado && prev.importaciones.some(i => i.hash === parsed.hash)) {
     let carpeta = false;
     if (State.fs) { try { await prepareStructure(); const orig = [...P.repo(trafo.code), `${trafo.code}_ORIGINAL.xlsx`]; if (!(await State.fs.read(orig))) await State.fs.write(orig, new Blob([parsed.buf])); await ensureConsolidado(trafo.code); carpeta = true; } catch (e) { console.warn(e); } }
     return { status: 'duplicado (ya importado)', nuevos: 0, actualizados: 0, carpeta };
@@ -412,6 +453,32 @@ function recomputeDays(trafoRec, all) { // asigna días desde lectura anterior, 
     for (const r of list) { r.dias = prevDate ? daysBetween(prevDate, r.fecha) : null; prevDate = r.fecha; }
   }
 }
+/* ---------- Estimado mensual (fórmula oficial LECTRA): E = ((Lf - Li) × F / D) × 30 ---------- */
+const parseNum = s => { const t = String(s ?? '').trim().replace(',', '.'); return t === '' ? null : /^-?\d+(\.\d+)?$/.test(t) ? Number(t) : NaN; };
+const round4 = n => Math.round((n + Number.EPSILON) * 1e4) / 1e4;
+function estimate({ li, lf, factor, fi, ff, cambio }) {
+  const out = (estado, extra = {}) => ({ estado, est: null, dias: fi && ff ? daysBetween(fi, ff) : null, dif: li != null && Number.isFinite(lf) ? round4(lf - li) : null, ...extra });
+  if (lf === null) return out('FALTA LECTURA FINAL');
+  if (!Number.isFinite(lf) || lf < 0) return out('LECTURA INVÁLIDA');
+  if (li === null || li === undefined) return out('SIN LECTURA HISTÓRICA');
+  if (li < 0) return out('LECTURA INICIAL INVÁLIDA');
+  if (!fi) return out('SIN FECHA HISTÓRICA');
+  if (!ff) return out('SIN FECHA ACTUAL');
+  const dias = daysBetween(fi, ff);
+  if (dias < 0) return out('FECHA FINAL ANTERIOR A LA INICIAL');
+  if (dias === 0) return out('CERO DÍAS');
+  if (factor === null) return out('SIN FACTOR');
+  if (!(factor > 0)) return out('FACTOR INVÁLIDO');
+  if (cambio) return out('CAMBIO DE MEDIDOR');
+  if (lf < li) return out('REQUIERE REVISIÓN');
+  return out('VÁLIDO', { est: round4((lf - li) * factor / dias * 30) });
+}
+/* Referencia histórica de cada registro de energía (1.8 y 2.8 son independientes) */
+function refOf(u, list, reg) {
+  if (reg === '18') { const p = previousOf(u, list); return p ? { li: p.valor, fecha: p.fecha || null, diag: p.diag, medidor: p.foto?.medidor, marca: p.foto?.marca } : null; }
+  const l = list.filter(r => r.valor28 !== undefined && r.valor28 !== null).at(-1);
+  return l ? { li: l.valor28, fecha: l.fecha, diag: l.diag, medidor: l.medidor, marca: l.marca } : null;
+}
 function userStatus(u, list) {
   if (!list.length) return 'Pendiente';
   return list.some(r => r.novedad || r.obs) ? 'Con novedad' : 'Visitado';
@@ -419,9 +486,13 @@ function userStatus(u, list) {
 
 /* ---------- Consolidado: construir / leer ---------- */
 const HEAD = {
-  usuarios: ['Código de usuario', 'Nombre', 'Dirección', 'Poste', 'Clasificación del servicio', 'Número del medidor', 'Marca', 'Tipo de medidor', 'Modo', 'Lectura inicial', 'Fecha de lectura inicial', 'Última lectura', 'Fecha de última lectura', 'Días desde la última lectura', 'Estado', 'Fotografía de la última medición'],
+  usuarios: ['Código de usuario', 'Nombre', 'Dirección', 'Poste', 'Clasificación del servicio', 'Número del medidor', 'Marca', 'Tipo de medidor', 'Modo', 'Lectura inicial', 'Fecha de lectura inicial', 'Última lectura', 'Fecha de última lectura', 'Días desde la última lectura', 'Estado', 'Fotografía de la última medición', 'Factor', 'Ciclo', 'Clasificación AGPE'],
   lecturas: ['ID de lectura', 'Código de usuario', 'Número de medidor', 'Marca', 'Valor de lectura', 'Fecha', 'Hora', 'Días desde lectura anterior', 'Diagnosticador', 'Observaciones', 'ID de fotografía', 'Estado de sincronización', 'Fecha de sincronización', 'Novedad', 'Fotografía de la medición'],
-  evid: ['ID de fotografía', 'ID de lectura', 'Código de usuario', 'Número de medidor', 'Fecha', 'Diagnosticador', 'Nombre del archivo', 'Ubicación en OneDrive', 'Fotografía (miniatura)'],
+  extra: [ // [encabezado, campo, tipo] — se agregan al final de LECTURAS
+    ['Nombre del usuario', 'nombre'], ['Ciclo', 'ciclo'], ['AGPE', 'agpe'],
+    ...['18', '28'].flatMap(k => { const e = k === '18' ? '1.8' : '2.8'; return [['Factor ' + e, 'factor' + k, 'n'], ['Lectura inicial ' + e, 'li' + k, 'n'], ['Lectura final ' + e, 'lf' + k, 'n'], ['Fecha inicial ' + e, 'fi' + k, 'd'], ['Fecha final ' + e, 'ff' + k, 'd'], ['Días ' + e, 'dias' + k, 'n'], ['Diferencia ' + e, 'dif' + k, 'n'], ['Estimado ' + e + ' (kWh/mes)', 'est' + k, 'n'], ['Estado del cálculo ' + e, 'estado' + k]]; }),
+    ['Ajustes en terreno', 'ajustes'], ['Fecha y hora de captura', 'creado'], ['ID de fotografía 2.8', 'fotoId2']],
+  evid: ['ID de fotografía', 'ID de lectura', 'Código de usuario', 'Número de medidor', 'Fecha', 'Diagnosticador', 'Nombre del archivo', 'Ubicación en OneDrive', 'Fotografía (miniatura)', 'Registro'],
 };
 async function buildConsolidated(trafoRec, readings, getThumb) {
   const E = XLSX_; const uMap = new Map(trafoRec.users.map(u => [u.codigo, u])); const today = todayISO();
@@ -435,20 +506,27 @@ async function buildConsolidated(trafoRec, readings, getThumb) {
     if (l.length) visitados++;
     urows.push([u.codigo, u.nombre, u.direccion, u.poste, u.clas, u.medidor, u.marca, u.tipo, u.modo,
       u.lecturaInicial ?? '', u.fechaInicial ? E.D(u.fechaInicial) : (u.lecturaInicial != null ? 'SIN FECHA HISTÓRICA' : ''),
-      last ? last.valor : '', last ? E.D(last.fecha) : '', ref ? daysBetween(ref, today) : 'SIN FECHA HISTÓRICA', userStatus(u, l), '']);
+      last ? last.valor : '', last ? E.D(last.fecha) : '', ref ? daysBetween(ref, today) : 'SIN FECHA HISTÓRICA', userStatus(u, l), '', u.factor ?? '', u.ciclo ?? '', [...l].reverse().find(r => r.agpe)?.agpe || u.agpe || '']);
     if (last) { const th = await thumbOf(last); const row = urows.length; if (th) { uImgs.push({ row, col: 15, bytes: th.bytes, w: th.w, h: th.h, key: th.key }); uH[row] = Math.round(th.h * 0.75) + 6; } if (last.fotoRuta) uLinks.push({ row, col: 11, target: last.fotoRuta.replace(/^02_MEDIDAS\/TRANSFORMADORES\/[^/]+\//, '') }); }
   }
   // Hoja LECTURAS y EVIDENCIAS
   const lImgs = [], lLinks = [], lH = {};
-  const lrows = [HEAD.lecturas.map(E.H)], erows = [HEAD.evid.map(E.H)], links = [], images = [], rowH = {};
+  const lrows = [[...HEAD.lecturas, ...HEAD.extra.map(x => x[0])].map(E.H)], erows = [HEAD.evid.map(E.H)], links = [], images = [], rowH = {};
   let k = 1;
   for (const r of readings) {
-    lrows.push([r.id, r.usuario, r.medidor, r.marca, r.valor, E.D(r.fecha), E.T(r.hora), r.dias ?? 'SIN FECHA HISTÓRICA', r.diag, r.obs || '', r.fotoId || '', r.estadoSync || 'Sincronizado', r.fechaSync ? E.D(r.fechaSync.slice(0, 10)) : '', r.novedad || '', '']);
+    lrows.push([r.id, r.usuario, r.medidor, r.marca, r.valor, E.D(r.fecha), E.T(r.hora), r.dias ?? 'SIN FECHA HISTÓRICA', r.diag, r.obs || '', r.fotoId || '', r.estadoSync || 'Sincronizado', r.fechaSync ? E.D(r.fechaSync.slice(0, 10)) : '', r.novedad || '', '', ...HEAD.extra.map(([, f, tipo]) => { const v = r[f]; if (v === undefined || v === null || v === '') return ''; return tipo === 'd' ? E.D(v) : tipo === 'n' ? Number(v) : String(v); })]);
     { const lr = lrows.length; const th = await thumbOf(r); if (th) { lImgs.push({ row: lr, col: 14, bytes: th.bytes, w: th.w, h: th.h, key: th.key }); lH[lr] = Math.round(th.h * 0.75) + 6; } if (r.fotoRuta) lLinks.push({ row: lr, col: 10, target: r.fotoRuta.replace(/^02_MEDIDAS\/TRANSFORMADORES\/[^/]+\//, '') }); }
     if (r.fotoId) {
       k++; const row = k; erows.push([r.fotoId, r.id, r.usuario, r.medidor, E.D(r.fecha), r.diag, r.fotoNombre || '', r.fotoRuta || '', '']);
       if (r.fotoRuta) links.push({ row, col: 7, target: r.fotoRuta.replace(/^02_MEDIDAS\/TRANSFORMADORES\/[^/]+\//, '') });
       const th = await thumbOf(r);
+      if (th) { images.push({ row, col: 8, bytes: th.bytes, w: th.w, h: th.h, key: th.key }); rowH[row] = Math.max(Math.round(th.h * 0.75) + 6, 30); }
+      if (r.agpe) erows[row - 1].push(r.fotoId2 || r.agpe === 'NO' ? '1.8' : '1.8 y 2.8');
+    }
+    if (r.fotoId2) {
+      k++; const row = k; erows.push([r.fotoId2, r.id, r.usuario, r.medidor, E.D(r.fecha), r.diag, r.fotoNombre2 || '', r.fotoRuta2 || '', '', '2.8']);
+      if (r.fotoRuta2) links.push({ row, col: 7, target: r.fotoRuta2.replace(/^02_MEDIDAS\/TRANSFORMADORES\/[^/]+\//, '') });
+      const th = await thumbOf({ ...r, fotoId: r.fotoId2 });
       if (th) { images.push({ row, col: 8, bytes: th.bytes, w: th.w, h: th.h, key: th.key }); rowH[row] = Math.max(Math.round(th.h * 0.75) + 6, 30); }
     }
   }
@@ -474,9 +552,9 @@ async function buildConsolidated(trafoRec, readings, getThumb) {
     ['Fecha de primera importación', E.D(tr.primeraImportacion.slice(0, 10))], ['Fecha de última actualización', E.D(todayISO())]];
   return XLSX_.build([
     { name: 'TRANSFORMADOR', rows: trows, widths: [32, 40], freeze: true },
-    { name: 'USUARIOS', rows: urows, widths: [16, 34, 36, 14, 14, 18, 9, 10, 8, 14, 16, 14, 16, 16, 14, 30], freeze: true, filter: true, images: uImgs, links: uLinks, rowHeights: uH },
-    { name: 'LECTURAS', rows: lrows, widths: [26, 16, 18, 9, 14, 12, 10, 14, 20, 40, 24, 16, 16, 30, 30], freeze: true, filter: true, images: lImgs, links: lLinks, rowHeights: lH },
-    { name: 'EVIDENCIAS', rows: erows, widths: [26, 26, 16, 18, 12, 20, 52, 60, 30], freeze: true, filter: true, links, images, rowHeights: rowH },
+    { name: 'USUARIOS', rows: urows, widths: [16, 34, 36, 14, 14, 18, 9, 10, 8, 14, 16, 14, 16, 16, 14, 30, 10, 10, 18], freeze: true, filter: true, images: uImgs, links: uLinks, rowHeights: uH },
+    { name: 'LECTURAS', rows: lrows, widths: [26, 16, 18, 9, 14, 12, 10, 14, 20, 40, 24, 16, 16, 30, 30, ...HEAD.extra.map(() => 18)], freeze: true, filter: true, images: lImgs, links: lLinks, rowHeights: lH },
+    { name: 'EVIDENCIAS', rows: erows, widths: [26, 26, 16, 18, 12, 20, 52, 60, 30, 12], freeze: true, filter: true, links, images, rowHeights: rowH },
     { name: 'RESUMEN', rows: resumen, widths: [38, 30], freeze: true },
   ]);
 }
@@ -487,9 +565,12 @@ async function parseConsolidated(file) { // devuelve lecturas con ruta de foto
   if (!L) return out; const ev = new Map();
   if (Ev) for (const [n, r] of Ev) if (n > 1) ev.set(r[0], { nombre: r[6], ruta: r[7] });
   const dt = v => typeof v === 'number' ? XLSX_.isoFromSerial(v) : String(v || '');
+  const cols = {}; for (const [i, h] of Object.entries(L.get(1) || {})) cols[h] = +i;
+  const extras = r => { const o = {}; for (const [h, f, tipo] of HEAD.extra) { const v = r[cols[h]]; if (v === undefined || v === '') continue; o[f] = tipo === 'd' ? dt(v) : tipo === 'n' ? Number(v) : String(v); }
+    if (o.lf28 !== undefined) o.valor28 = o.lf28; if (o.fotoId2) { const f = ev.get(o.fotoId2); o.fotoNombre2 = f?.nombre; o.fotoRuta2 = f?.ruta; } return o; };
   for (const [n, r] of [...L].sort((a, b) => a[0] - b[0])) {
     if (n === 1 || !r[0]) continue; const f = ev.get(r[10]);
-    out.push({ id: String(r[0]), usuario: String(r[1]), medidor: String(r[2] ?? ''), marca: String(r[3] ?? ''), valor: Number(r[4]), fecha: dt(r[5]), hora: typeof r[6] === 'number' ? XLSX_.timeFromFraction(r[6]) : String(r[6] || ''), dias: typeof r[7] === 'number' ? r[7] : null, diag: String(r[8] ?? ''), obs: String(r[9] ?? ''), fotoId: r[10] ? String(r[10]) : '', estadoSync: 'Sincronizado', fechaSync: r[12] ? dt(r[12]) : '', novedad: String(r[13] ?? ''), fotoNombre: f?.nombre, fotoRuta: f?.ruta });
+    out.push({ id: String(r[0]), usuario: String(r[1]), medidor: String(r[2] ?? ''), marca: String(r[3] ?? ''), valor: Number(r[4]), fecha: dt(r[5]), hora: typeof r[6] === 'number' ? XLSX_.timeFromFraction(r[6]) : String(r[6] || ''), dias: typeof r[7] === 'number' ? r[7] : null, diag: String(r[8] ?? ''), obs: String(r[9] ?? ''), fotoId: r[10] ? String(r[10]) : '', estadoSync: 'Sincronizado', fechaSync: r[12] ? dt(r[12]) : '', novedad: String(r[13] ?? ''), fotoNombre: f?.nombre, fotoRuta: f?.ruta, ...extras(r) });
   }
   return out;
 }
@@ -509,6 +590,7 @@ const releaseLock = async lk => { try { await State.fs.remove(lk.path); } catch 
 
 /* ---------- Lectura remota (fusión) y sincronización ---------- */
 const syncing = new Set();
+const photosOf = r => [[r.fotoId, r.fotoNombre], [r.fotoId2, r.fotoNombre2]].filter(x => x[0]);
 async function pullRemote(code) { // trae al dispositivo las lecturas del consolidado; re-encola las propias que no aparecen
   if (!State.fs) return 0;
   const f = await State.fs.read([...P.med(code), `${code}_CONSOLIDADO.xlsx`]); if (!f) return 0;
@@ -529,11 +611,13 @@ async function syncTrafo(code) {
     lock = await acquireLock(code);
     const tr = await DB.get('trafos', code);
     for (const r of pend) { // 1) fotografías
-      const blob = await DB.get('photos', r.fotoId); if (!blob) throw new Error('Falta la fotografía local de ' + r.id);
-      const dir = P.fotoDir(code, r.usuario); const name = r.fotoNombre;
-      await State.fs.write([...dir, name], blob.orig);
-      await State.fs.write([...P.thumbDir(code), r.fotoId + '.jpg'], blob.thumb);
-      const back = await State.fs.read([...dir, name]); if (!back || back.size !== blob.orig.size) throw new Error('No se pudo verificar la fotografía ' + name);
+      for (const [fid, name] of photosOf(r)) {
+        const blob = await DB.get('photos', fid); if (!blob) throw new Error('Falta la fotografía local de ' + r.id);
+        const dir = P.fotoDir(code, r.usuario);
+        await State.fs.write([...dir, name], blob.orig);
+        await State.fs.write([...P.thumbDir(code), fid + '.jpg'], blob.thumb);
+        const back = await State.fs.read([...dir, name]); if (!back || back.size !== blob.orig.size) throw new Error('No se pudo verificar la fotografía ' + name);
+      }
     }
     await pullRemote(code);
     const now = nowLocal(); const nowDate = now;
@@ -565,7 +649,7 @@ async function exportZip() { // alternativa sin carpeta vinculada (iOS, Firefox.
   const fs = new ZipFS();
   for (const tr of await DB.all('trafos')) {
     const rs = await DB.byTrafo(tr.code); if (!rs.length) continue; recomputeDays(tr, rs);
-    for (const r of rs) { const b = await DB.get('photos', r.fotoId); if (b) { await fs.write([...P.fotoDir(tr.code, r.usuario), r.fotoNombre], b.orig); await fs.write([...P.thumbDir(tr.code), r.fotoId + '.jpg'], b.thumb); } }
+    for (const r of rs) for (const [fid, name] of photosOf(r)) { const b = await DB.get('photos', fid); if (b) { await fs.write([...P.fotoDir(tr.code, r.usuario), name], b.orig); await fs.write([...P.thumbDir(tr.code), fid + '.jpg'], b.thumb); } }
     const getThumb = async r => { const b = await DB.get('photos', r.fotoId); return b ? thumbInfo(b.thumb, r.fotoId) : null; };
     const out = await buildConsolidated(tr, rs.map(r => ({ ...r, estadoSync: r.estado === 'sincronizado' ? 'Sincronizado' : 'Pendiente' })), getThumb);
     await fs.write([...P.med(tr.code), `${tr.code}_CONSOLIDADO.xlsx`], out);
@@ -667,7 +751,7 @@ async function renderUsersList(t) {
   ${rows.map(({ u, l, prev, dias, st }) => `<a class="card user st-${st.replace(' ', '')}" href="#/t/${encodeURIComponent(t.code)}/u/${encodeURIComponent(u.codigo)}">
     <div class="ch"><b>${esc(u.codigo)}</b><span class="pill ${st === 'Pendiente' ? '' : st === 'Visitado' ? 'okp' : 'warnp'}">${st}</span></div>
     <div>${esc(u.nombre)}</div><small>${esc(u.direccion)} · Poste ${esc(u.poste)}</small>
-    <div class="meta"><span>Medidor ${esc(u.medidor)}</span><span>${esc(u.marca)} ${esc(u.tipo)}</span></div>
+    <div class="meta"><span>Medidor ${esc(u.medidor)}</span><span>${esc(u.marca)} ${esc(u.tipo)}</span>${u.ciclo ? `<span class="ciclo">Ciclo ${esc(u.ciclo)}</span>` : ''}</div>
     <div class="meta"><span>Inicial: <b>${u.lecturaInicial ?? '—'}</b></span><span>Última: <b>${l.length ? l.at(-1).valor : '—'}</b> ${l.length ? fmtDate(l.at(-1).fecha) : ''}</span>
     <span class="${dias !== null && dias > State.interval ? 'late' : ''}">${dias !== null ? dias + ' días' : (prev ? 'SIN FECHA HISTÓRICA' : '')}</span></div></a>`).join('') || '<p class="muted">Sin resultados.</p>'}</main>` + tabs('#/t');
   $('#q').oninput = e => { U.q = e.target.value; clearTimeout(renderUsersList.t); renderUsersList.t = setTimeout(async () => { await renderUsersList(t); const i = $('#q'); i.focus(); i.setSelectionRange(99, 99); }, 250); };
@@ -675,68 +759,163 @@ async function renderUsersList(t) {
 }
 
 /* ---- Registro individual ---- */
-let photoState = { file: null, url: null }, saving = false;
-async function photoURL(r) {
-  const b = await DB.get('photos', r.fotoId); if (b) return URL.createObjectURL(b.thumb);
-  if (State.fs && r.fotoId) { const f = await State.fs.read([...P.thumbDir(r.trafo), r.fotoId + '.jpg']) || (r.fotoRuta ? await State.fs.read(r.fotoRuta.split('/')) : null); if (f) return URL.createObjectURL(f); }
+let saving = false;
+async function photoURL(r, id = r.fotoId, ruta = r.fotoRuta) {
+  const b = await DB.get('photos', id); if (b) return URL.createObjectURL(b.thumb);
+  if (State.fs && id) { const f = await State.fs.read([...P.thumbDir(r.trafo), id + '.jpg']) || (ruta ? await State.fs.read(ruta.split('/')) : null); if (f) return URL.createObjectURL(f); }
   return null;
+}
+const fmtN = n => n === null || n === undefined ? '—' : Number(n).toLocaleString('es-CO', { maximumFractionDigits: 2 });
+const MOTIVOS = ['Reinicio del medidor', 'Rollover (vuelta del contador)', 'Cambio de medidor', 'Error en la lectura anterior', 'Otra novedad'];
+const ENERGIA = { 18: '1.8', 28: '2.8' };
+const photoBox = (k, titulo) => `<div class="photo" id="ph${k}"><label>${titulo}</label><div id="pv${k}" class="pv">Sin fotografía</div>
+  <div class="two"><button class="btn primary" id="cam${k}" type="button">📷 TOMAR FOTO</button><button class="btn" id="gal${k}" type="button">🖼 Galería</button></div>
+  <input type="file" id="fcam${k}" accept="image/*" capture="environment" hidden><input type="file" id="fgal${k}" accept="image/*" hidden></div>`;
+function regCard(k, ref, factor, factorSrc, today) {
+  return `<section class="card" id="reg${k}"><h2>Energía ${ENERGIA[k]}</h2>
+    <div class="kv"><span>Lectura inicial ${ENERGIA[k]}</span><b>${ref ? ref.li : 'SIN LECTURA HISTÓRICA'}</b></div>
+    <div class="two"><label>Fecha de lectura anterior<input type="date" id="fi${k}" value="${ref?.fecha || ''}"></label><label>Fecha de lectura actual<input type="date" id="ff${k}" value="${today}" max="${today}"></label></div>
+    ${ref?.fecha ? '' : '<small class="late">SIN FECHA HISTÓRICA</small>'}
+    <label>Lectura final ${ENERGIA[k]} (sin separador de miles)<input id="${k === '18' ? 'val' : 'val28'}" class="bigin" inputmode="decimal" autocomplete="off" placeholder="0.00"></label>
+    <div class="two"><label>Factor<input id="fa${k}" inputmode="decimal" value="${esc(factor ?? '')}" placeholder="Sin dato"></label><label>Cantidad de días<input id="dd${k}" readonly tabindex="-1"></label></div>
+    <small class="muted">${esc(factorSrc)}</small></section>`;
+}
+function estCard(k, r, factor) {
+  const ok = r.estado === 'VÁLIDO'; const bad = ['REQUIERE REVISIÓN', 'FECHA FINAL ANTERIOR A LA INICIAL', 'FACTOR INVÁLIDO', 'LECTURA INVÁLIDA', 'CERO DÍAS', 'CAMBIO DE MEDIDOR'].includes(r.estado);
+  return `<div class="est ${ok ? 'ok' : bad ? 'bad' : ''}" id="est${k}"><h3>ESTIMADO MENSUAL ${ENERGIA[k]}</h3>
+    ${ok ? `<span class="big">${fmtN(r.est)} <small style="display:inline">kWh/mes</small></span>` : `<b class="${bad ? 'late' : 'muted'}">${r.estado}</b>`}
+    <div class="meta"><span>Factor: ${Number.isFinite(factor) ? fmtN(factor) : '—'}</span><span>Días: ${r.dias ?? '—'}</span><span>Diferencia: ${fmtN(r.dif)}</span></div></div>`;
 }
 async function viewUser(code, ucode) {
   const t = await DB.get('trafos', code); const u = t?.users.find(x => x.codigo === ucode); if (!u) return nav('#/t/' + encodeURIComponent(code));
   if (State.fs) { try { await pullRemote(code); } catch { } }
-  await updatePend(); const rs = await DB.byTrafo(code); recomputeDays(t, rs); const l = readingsOfUser(rs, code, ucode); const prev = previousOf(u, l); const baseCount = l.length;
-  photoState = { file: null, url: null };
-  const dias = prev?.fecha ? daysBetween(prev.fecha, todayISO()) : null; const now = new Date();
-  const prevPhoto = l.length && l.at(-1).fotoId ? await photoURL(l.at(-1)) : null;
+  await updatePend(); const rs = await DB.byTrafo(code); recomputeDays(t, rs); const l = readingsOfUser(rs, code, ucode); const last = l.at(-1);
+  const ref18 = refOf(u, l, '18'), ref28 = refOf(u, l, '28');
+  const today = todayISO(); const dias = ref18?.fecha ? daysBetween(ref18.fecha, today) : null;
+  const prevPhoto = last?.fotoId ? await photoURL(last) : null;
+  const fac = k => u.factor !== undefined && u.factor !== null ? [u.factor, 'Factor tomado de la plantilla'] : (() => { const p = [...l].reverse().find(r => r['factor' + k]); return p ? [p['factor' + k], 'Factor registrado en terreno en una visita anterior'] : [null, 'La plantilla no trae FACTOR: regístrelo solo si lo verificó']; })();
+  const agpe0 = [...l].reverse().find(r => r.agpe)?.agpe || u.agpe || '';
+  const faltan = [u.factor ? '' : 'FACTOR', u.ciclo ? '' : 'CICLO'].filter(Boolean);
+  const med0 = last?.medidor || u.medidor, marca0 = last?.marca || u.marca;
   app().innerHTML = topbar(`${code} · ${ucode}`, `#/t/${encodeURIComponent(code)}`) + `<main class="reg">
-   <section class="card"><h2>Medidor</h2><b>${esc(u.nombre)}</b><small>${esc(u.direccion)} · Poste ${esc(u.poste)} · ${esc(u.clas)}</small>
-    <div class="kv"><span>Número</span><b>${esc(u.medidor)}</b><span>Marca</span><b>${esc(u.marca)}</b><span>Tipo / Modo</span><b>${esc(u.tipo)} / ${esc(u.modo)}</b></div>
-    <details><summary>Verificar medidor en terreno</summary><div class="two"><label>Número observado<input id="mo" inputmode="numeric" value="${esc(u.medidor)}"></label><label>Marca observada<input id="ma" value="${esc(u.marca)}"></label></div><small class="muted">Si difiere, se registra como posible cambio de equipo. Los datos originales no se modifican.</small></details></section>
-   <section class="card"><h2>Lectura anterior</h2>${prev ? `<div class="big">${prev.valor}</div><small>${prev.fecha ? fmtDate(prev.fecha) + ' · hace <b>' + dias + ' días</b>' : '<b>SIN FECHA HISTÓRICA</b>'} · ${esc(prev.diag)}</small>${prevPhoto ? `<img class="thumb" src="${prevPhoto}" alt="Foto anterior">` : ''}` : '<p class="muted">Sin lectura anterior.</p>'}</section>
-   <section class="card"><h2>Lectura actual</h2>
-    <label>Valor del medidor<input id="val" class="bigin" inputmode="decimal" autocomplete="off" placeholder="0.00"></label>
-    <div class="muted small">Fecha y hora: ${fmtDate(todayISO(now))} ${timeHMS(now)} · ${esc(State.diag || 'SIN DIAGNOSTICADOR')}</div>
-    <div class="photo"><div id="pv" class="pv">Sin fotografía</div>
-     <div class="two"><button class="btn primary" id="cam" type="button">📷 TOMAR FOTO</button><button class="btn" id="gal" type="button">🖼 Galería</button></div>
-     <input type="file" id="fcam" accept="image/*" capture="environment" hidden><input type="file" id="fgal" accept="image/*" hidden></div>
-    <label>Observaciones<textarea id="obs" rows="2" placeholder="Opcional (obligatoria si hay advertencias)"></textarea></label>
-    <div id="msg" class="alert warn" hidden></div>
-    <div class="two"><button class="btn big primary" id="save" type="button">GUARDAR REGISTRO</button><button class="btn big" id="cancel" type="button">CANCELAR</button></div></section>
+   <section class="card" id="info"><h2>Información del usuario</h2><b>${esc(u.nombre)}</b>
+    <div class="kv"><span>Código</span><b>${esc(u.codigo)}</b><span>Dirección</span><b>${esc(u.direccion)}</b><span>Poste / Servicio</span><b>${esc(u.poste)} / ${esc(u.clas)}</b><span>Número de medidor</span><b>${esc(u.medidor)}</b><span>Marca</span><b>${esc(u.marca)}</b><span>Tipo / Modo</span><b>${esc(u.tipo)} / ${esc(u.modo)}</b>
+     <span>Lectura anterior</span><b>${ref18 ? ref18.li : '—'}</b><span>Fecha de lectura anterior</span><b>${ref18?.fecha ? fmtDate(ref18.fecha) + ' · hace ' + dias + ' días' : 'SIN FECHA HISTÓRICA'}</b></div>
+    ${prevPhoto ? `<img class="thumb" src="${prevPhoto}" alt="Foto anterior">` : ''}
+    <details><summary>Verificar medidor en terreno</summary><div class="two"><label>Número observado<input id="mo" inputmode="numeric" value="${esc(med0)}"></label><label>Marca observada<input id="ma" value="${esc(marca0)}"></label></div><small class="muted">Si difiere, se registra como posible cambio de equipo. Los datos originales no se modifican.</small></details></section>
+   <section class="card"><h2>Factor y ciclo</h2><div class="fc"><div><span>Factor</span><b>${esc(u.factor ?? '—')}</b></div><div class="hl"><span>CICLO</span><b>${esc(u.ciclo ?? '—')}</b></div></div>
+    ${faltan.length ? `<div class="alert warn">Sin información de ${faltan.join(' y ')} en la plantilla importada.</div>` : ''}</section>
+   <section class="card"><h2>¿El usuario es AGPE?</h2><div class="seg" id="agpe"><button type="button" class="btn" data-a="NO">NO – Usuario convencional</button><button type="button" class="btn" data-a="SI">SÍ – Usuario AGPE</button></div></section>
+   ${regCard('18', ref18, ...fac('18'), today)}
+   ${regCard('28', ref28, ...fac('28'), today)}
+   <section class="card"><h2>Estimados mensuales</h2><div id="ests"></div>
+    <div id="motbox" hidden><div class="alert warn">La lectura final es inferior a la inicial. El cálculo se detiene: revise y documente la causa.</div><label>Motivo<select id="mot"><option value="">Seleccione…</option>${MOTIVOS.map(m => `<option>${m}</option>`).join('')}</select></label></div></section>
+   <section class="card"><h2>Observaciones</h2><textarea id="obs" rows="2" placeholder="Opcional (obligatoria si hay advertencias)"></textarea></section>
+   <section class="card"><h2>Evidencia fotográfica</h2>${photoBox('', 'Fotografía del medidor (obligatoria)')}${photoBox('2', 'Fotografía del registro 2.8 (opcional, si se muestra en otra pantalla)')}
+    <div class="muted small">${esc(State.diag || 'SIN DIAGNOSTICADOR')}</div></section>
+   <div id="msg" class="alert warn" hidden></div>
+   <div class="two"><button class="btn big primary" id="save" type="button">GUARDAR REGISTRO</button><button class="btn big" id="cancel" type="button">CANCELAR</button></div>
    <section class="card"><h2>Historial (${l.length})</h2>${l.length ? '' : '<p class="muted">Sin lecturas de campo registradas.</p>'}<div id="hist"></div></section></main>` + tabs('#/t');
-  const hist = $('#hist'); for (const r of [...l].reverse()) { const url = await photoURL(r); hist.insertAdjacentHTML('beforeend', `<div class="h"><div><b>${r.valor}</b> <span class="pill ${r.estado === 'sincronizado' ? 'okp' : r.estado === 'error' ? 'warnp' : ''}">${r.estado}</span><br><small>${fmtDate(r.fecha)} ${r.hora} · ${r.dias != null ? r.dias + ' días desde anterior' : 'SIN FECHA HISTÓRICA'}<br>${esc(r.diag)}${r.novedad ? '<br><span class="late">' + esc(r.novedad) + '</span>' : ''}${r.obs ? '<br>' + esc(r.obs) : ''}${r.error ? '<br><span class="late">' + esc(r.error) + '</span>' : ''}</small></div>${url ? `<img class="thumb" src="${url}" alt="Evidencia">` : ''}</div>`); }
-  const setPhoto = f => { if (!f) return; photoState.file = f; if (photoState.url) URL.revokeObjectURL(photoState.url); photoState.url = URL.createObjectURL(f); $('#pv').innerHTML = `<img src="${photoState.url}" alt="Vista previa"><button class="btn small" id="rep" type="button">↺ Repetir</button>`; $('#rep').onclick = () => $('#fcam').click(); };
-  $('#cam').onclick = () => $('#fcam').click(); $('#gal').onclick = () => $('#fgal').click();
-  $('#fcam').onchange = e => setPhoto(e.target.files[0]); $('#fgal').onchange = e => setPhoto(e.target.files[0]);
+
+  const ctx = { t, u, l, ref18, ref28, agpe: agpe0, photos: {} };
+  ctx.compute = () => {
+    const mo = $('#mo').value.trim(), ma = $('#ma').value.trim().toUpperCase(); const out = {};
+    for (const k of ctx.agpe === 'SI' ? ['18', '28'] : ['18']) {
+      const ref = ctx['ref' + k]; const factor = parseNum($('#fa' + k).value);
+      const cambio = (!!mo && mo !== (ref?.medidor || u.medidor)) || (!!ma && ma !== String(ref?.marca || u.marca || '').toUpperCase());
+      const x = { li: ref ? ref.li : null, lf: parseNum($(k === '18' ? '#val' : '#val28').value), factor, fi: $('#fi' + k).value || null, ff: $('#ff' + k).value || null, cambio };
+      out[k] = { ...x, ...estimate(x) };
+    }
+    return out;
+  };
+  const update = () => {
+    const c = ctx.compute(); $('#msg').hidden = true;
+    document.querySelectorAll('#agpe .btn').forEach(b => { const on = b.dataset.a === ctx.agpe; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); });
+    $('#reg28').hidden = $('#ph2').hidden = ctx.agpe !== 'SI';
+    for (const k in c) $('#dd' + k).value = c[k].dias ?? '—';
+    $('#ests').innerHTML = Object.keys(c).map(k => estCard(k, c[k], c[k].factor)).join('');
+    $('#motbox').hidden = !Object.values(c).some(x => x.li !== null && Number.isFinite(x.lf) && x.lf < x.li);
+  };
+  document.querySelectorAll('#agpe .btn').forEach(b => b.onclick = () => { ctx.agpe = b.dataset.a; update(); });
+  // La fecha de la visita es una sola: ambos campos se mantienen iguales
+  for (const [a, b] of [['#ff18', '#ff28'], ['#ff28', '#ff18']]) $(a).addEventListener('input', () => { $(b).value = $(a).value; });
+  $('main').addEventListener('input', update); $('main').addEventListener('change', update);
+
+  for (const k of ['', '2']) {
+    const setPhoto = f => { if (!f) return; const old = ctx.photos[k]; if (old) URL.revokeObjectURL(old.url); ctx.photos[k] = { file: f, url: URL.createObjectURL(f) }; $('#pv' + k).innerHTML = `<img src="${ctx.photos[k].url}" alt="Vista previa"><button class="btn small" type="button">↺ Repetir</button>`; $('#pv' + k + ' button').onclick = () => $('#fcam' + k).click(); };
+    $('#cam' + k).onclick = () => $('#fcam' + k).click(); $('#gal' + k).onclick = () => $('#fgal' + k).click();
+    $('#fcam' + k).onchange = e => setPhoto(e.target.files[0]); $('#fgal' + k).onchange = e => setPhoto(e.target.files[0]);
+  }
   $('#cancel').onclick = () => nav('#/t/' + encodeURIComponent(code));
-  $('#save').onclick = () => saveReading(t, u, prev, baseCount);
+  $('#save').onclick = () => saveReading(ctx);
+  update();
+
+  const hist = $('#hist'); for (const r of [...l].reverse()) {
+    const url = await photoURL(r); const url2 = r.fotoId2 ? await photoURL(r, r.fotoId2, r.fotoRuta2) : null;
+    const linea = k => r['estado' + k] ? `<br>${ENERGIA[k]}: <b>${r['lf' + k]}</b> · ${r['est' + k] != null ? fmtN(r['est' + k]) + ' kWh/mes' : esc(r['estado' + k])}${r['dias' + k] != null ? ' · ' + r['dias' + k] + ' días' : ''}${r['factor' + k] != null ? ' · factor ' + fmtN(r['factor' + k]) : ''}` : '';
+    hist.insertAdjacentHTML('beforeend', `<div class="h"><div><b>${r.valor}</b> <span class="pill ${r.estado === 'sincronizado' ? 'okp' : r.estado === 'error' ? 'warnp' : ''}">${r.estado}</span>${r.agpe === 'SI' ? ' <span class="pill">AGPE</span>' : ''}<br><small>${fmtDate(r.fecha)} ${r.hora} · ${r.dias != null ? r.dias + ' días desde anterior' : 'SIN FECHA HISTÓRICA'}<br>${esc(r.diag)}${linea('18')}${linea('28')}${r.novedad ? '<br><span class="late">' + esc(r.novedad) + '</span>' : ''}${r.ajustes ? '<br>' + esc(r.ajustes) : ''}${r.obs ? '<br>' + esc(r.obs) : ''}${r.error ? '<br><span class="late">' + esc(r.error) + '</span>' : ''}</small></div><div>${url ? `<img class="thumb" src="${url}" alt="Evidencia">` : ''}${url2 ? `<img class="thumb" src="${url2}" alt="Evidencia 2.8">` : ''}</div></div>`);
+  }
 }
 const WARN_PHOTO = 'ADVERTENCIA: Para registrar una nueva lectura es obligatorio adjuntar una fotografía del medidor que evidencie el valor ingresado';
 const WARN_LOWER = 'ADVERTENCIA: La nueva lectura es inferior a la última lectura registrada. Verifique el medidor, el valor y posibles cambios o reinicios del equipo';
-async function saveReading(t, u, prev, baseCount) {
-  if (saving) return; const msg = $('#msg'); msg.hidden = true; const fail = m => { msg.textContent = m; msg.hidden = false; msg.scrollIntoView({ block: 'center' }); };
-  const raw = $('#val').value.trim().replace(',', '.');
+async function saveReading(ctx) {
+  if (saving) return; const { t, u } = ctx; const msg = $('#msg'); msg.hidden = true; const fail = m => { msg.textContent = m; msg.hidden = false; msg.scrollIntoView({ block: 'center' }); };
   if (!State.diag) return fail('Indique su nombre de diagnosticador en Ajustes.');
-  if (!raw) return fail('La lectura no puede estar vacía.');
-  if (!/^-?\d+(\.\d+)?$/.test(raw)) return fail('La lectura debe ser un valor numérico.');
-  const valor = parseFloat(raw); if (valor < 0) return fail('La lectura no puede ser negativa.');
-  if (!photoState.file) return fail(WARN_PHOTO);
+  if (!ctx.agpe) return fail('Indique si el usuario es AGPE (SÍ o NO).');
+  const c = ctx.compute(); const keys = Object.keys(c);
+  for (const k of keys) {
+    const x = c[k], e = ENERGIA[k];
+    if (x.lf === null) return fail(`La lectura ${e} no puede estar vacía.`);
+    if (Number.isNaN(x.lf)) return fail(`La lectura ${e} debe ser un valor numérico.`);
+    if (x.lf < 0) return fail(`La lectura ${e} no puede ser negativa.`);
+    if (x.factor !== null && !(x.factor > 0)) return fail(`El factor ${e} no es válido: debe ser un número mayor que cero.`);
+    if (!x.ff) return fail('Indique la fecha de lectura actual.');
+    if (x.ff > todayISO()) return fail('La fecha de lectura actual no puede ser futura.');
+    if (x.fi && x.ff < x.fi) return fail(`La fecha actual no puede ser anterior a la fecha de lectura anterior (${e}).`);
+  }
+  const ff = c[18].ff; const ultima = ctx.l.at(-1);
+  if (ultima && ff < ultima.fecha) return fail(`Ya existe una lectura del ${fmtDate(ultima.fecha)}: la fecha actual no puede ser anterior.`);
+  if (!ctx.photos['']) return fail(WARN_PHOTO);
+  const inferior = keys.filter(k => c[k].li !== null && c[k].lf < c[k].li);
+  const motivo = inferior.length ? $('#mot').value : '';
+  if (inferior.length && !motivo) return fail('Seleccione el motivo por el cual la lectura final es inferior a la inicial.');
   saving = true; $('#save').disabled = true;
   try {
-    let obs = $('#obs').value.trim(); const novedades = [];
+    let obs = $('#obs').value.trim(); const novedades = [], ajustes = [];
     const mo = $('#mo').value.trim(), ma = $('#ma').value.trim().toUpperCase();
     // Concurrencia: ¿alguien registró una lectura mientras tanto?
     if (State.fs) { try { await pullRemote(t.code); } catch { } }
     const l = readingsOfUser(await DB.byTrafo(t.code), t.code, u.codigo);
-    if (l.length > baseCount) { const n = l.at(-1); const r = await modal(`<h3>Nueva lectura de otro diagnosticador</h3><p>Se acaba de registrar <b>${n.valor}</b> el ${fmtDate(n.fecha)} ${n.hora} por <b>${esc(n.diag)}</b>. Ambos registros se conservarán.</p>`, [{ label: 'Continuar y guardar', cls: 'primary', value: true }, { label: 'Cancelar', value: false }]); if (!r.v) throw 'cancel'; prev = previousOf(u, l); }
-    const needObs = async (w, tag) => { novedades.push(tag); for (;;) { const r = await modal(`<h3>Confirmar</h3><p class="late">${esc(w)}</p><textarea rows="3" placeholder="Observación obligatoria">${esc(obs)}</textarea>`, [{ label: 'Confirmar y continuar', cls: 'primary', value: true }, { label: 'Volver', value: false }]); if (!r.v) throw 'cancel'; if (r.extra.trim()) { obs = r.extra.trim(); return; } await alertM('Observación requerida', 'Debe registrar una observación para continuar.'); } };
-    if (prev && valor < prev.valor) await needObs(WARN_LOWER, 'LECTURA INFERIOR A LA ANTERIOR');
-    const cambio = (mo && mo !== u.medidor) || (ma && ma !== (u.marca || '').toUpperCase());
-    if (cambio) await needObs(`ADVERTENCIA: El medidor observado (${mo || '—'} / ${ma || '—'}) no coincide con el registro original (${u.medidor} / ${u.marca}). Posible cambio de equipo.`, 'POSIBLE CAMBIO DE MEDIDOR');
+    if (l.length > ctx.l.length) {
+      const n = l.at(-1);
+      for (const k of ['18', '28']) { const nueva = refOf(u, l, k); const antes = ctx['ref' + k]; if (nueva && $('#fi' + k).value === (antes?.fecha || '')) $('#fi' + k).value = nueva.fecha || ''; ctx['ref' + k] = nueva; const card = $(`#reg${k} .kv b`); if (card) card.textContent = nueva ? nueva.li : 'SIN LECTURA HISTÓRICA'; }
+      ctx.l = l; $('#mo').dispatchEvent(new Event('input', { bubbles: true }));
+      await alertM('Nueva lectura de otro diagnosticador', `Se acaba de registrar <b>${n.valor}</b> el ${fmtDate(n.fecha)} ${n.hora} por <b>${esc(n.diag)}</b>. Los estimados se recalcularon: revíselos y pulse GUARDAR de nuevo. Ambos registros se conservarán.`);
+      return;
+    }
+    const needObs = async (w, tag) => { if (tag) novedades.push(tag); for (;;) { const r = await modal(`<h3>Confirmar</h3><p class="late">${esc(w)}</p><textarea rows="3" placeholder="Observación obligatoria">${esc(obs)}</textarea>`, [{ label: 'Confirmar y continuar', cls: 'primary', value: true }, { label: 'Volver', value: false }]); if (!r.v) throw 'cancel'; if (r.extra.trim()) { obs = r.extra.trim(); return; } await alertM('Observación requerida', 'Debe registrar una observación para continuar.'); } };
+    if (inferior.length) await needObs(`${WARN_LOWER} (${inferior.map(k => ENERGIA[k]).join(' y ')}). Motivo: ${motivo}. No se generará estimado para ese registro.`, `LECTURA ${inferior.map(k => ENERGIA[k]).join(' y ')} INFERIOR A LA ANTERIOR: ${motivo.toUpperCase()}`);
+    const cambio = keys.some(k => { const ref = ctx['ref' + k]; return (mo && mo !== (ref?.medidor || u.medidor)) || (ma && ma !== String(ref?.marca || u.marca || '').toUpperCase()); });
+    if (cambio) await needObs(`ADVERTENCIA: El medidor observado (${mo || '—'} / ${ma || '—'}) no coincide con el registrado. Posible cambio de equipo: no se generará estimado.`, 'POSIBLE CAMBIO DE MEDIDOR');
+    if (keys.some(k => c[k].estado === 'CERO DÍAS')) await needObs('La lectura anterior es de la misma fecha (cero días). Se guardará sin estimado.', 'LECTURA CON CERO DÍAS');
+    // Trazabilidad de datos corregidos o completados en terreno
+    for (const k of keys) {
+      const e = ENERGIA[k], ref = ctx['ref' + k];
+      if ((c[k].fi || '') !== (ref?.fecha || '')) ajustes.push(`Fecha anterior ${e} ingresada en terreno: ${c[k].fi ? fmtDate(c[k].fi) : 'vacía'} (historial: ${ref?.fecha ? fmtDate(ref.fecha) : 'sin fecha'})`);
+      if (u.factor != null ? c[k].factor !== Number(u.factor) : c[k].factor !== null) ajustes.push(`Factor ${e} registrado en terreno: ${c[k].factor ?? 'vacío'} (plantilla: ${u.factor ?? 'sin dato'})`);
+    }
+    const corregido = keys.some(k => (c[k].fi || '') !== (ctx['ref' + k]?.fecha || '') || (u.factor != null && c[k].factor !== Number(u.factor)));
+    if (corregido) await needObs('Modificó la fecha anterior o el factor. Explique el soporte del cambio. El historial no se modifica.');
     const now = new Date(); const id = 'L' + todayISO(now).replace(/-/g, '') + '-' + timeHMS(now).replace(/:/g, '') + '-' + rid(2);
-    const fotoId = 'F' + id.slice(1); const fotoNombre = `${safe(t.code)}_${safe(u.codigo)}_${id}_${todayISO(now).replace(/-/g, '')}_${rid(3)}.jpg`;
-    const ph = await processPhoto(photoState.file);
-    await DB.put('photos', ph, fotoId);
-    const rec = { id, trafo: t.code, usuario: u.codigo, medidor: mo || u.medidor, marca: ma || u.marca, valor, fecha: todayISO(now), hora: timeHMS(now), diag: State.diag, obs, novedad: [...new Set(novedades)].join(' | '), fotoId, fotoNombre, fotoRuta: [...P.fotoDir(t.code, u.codigo), fotoNombre].join('/'), estado: 'pendiente', estadoSync: 'Pendiente', creado: now.toISOString() };
+    const foto = async (k, sufijo) => {
+      const fid = 'F' + id.slice(1) + sufijo; const nombre = `${safe(t.code)}_${safe(u.codigo)}_${id}${sufijo}_${ff.replace(/-/g, '')}_${rid(3)}.jpg`;
+      await DB.put('photos', await processPhoto(ctx.photos[k].file), fid);
+      return [fid, nombre, [...P.fotoDir(t.code, u.codigo), nombre].join('/')];
+    };
+    const [fotoId, fotoNombre, fotoRuta] = await foto('', '');
+    const rec = { id, trafo: t.code, usuario: u.codigo, nombre: u.nombre, ciclo: u.ciclo ?? '', agpe: ctx.agpe, medidor: mo || ultima?.medidor || u.medidor, marca: ma || ultima?.marca || u.marca, valor: c[18].lf, fecha: ff, hora: timeHMS(now), diag: State.diag, obs, novedad: [...new Set(novedades)].join(' | '), ajustes: ajustes.join(' | '), fotoId, fotoNombre, fotoRuta, estado: 'pendiente', estadoSync: 'Pendiente', creado: now.toISOString() };
+    for (const k of keys) Object.assign(rec, { ['li' + k]: c[k].li, ['lf' + k]: c[k].lf, ['fi' + k]: c[k].fi, ['ff' + k]: c[k].ff, ['dias' + k]: c[k].dias, ['dif' + k]: c[k].dif, ['factor' + k]: c[k].factor, ['est' + k]: c[k].est, ['estado' + k]: c[k].estado });
+    if (ctx.agpe === 'SI') { rec.valor28 = c[28].lf; if (ctx.photos['2']) [rec.fotoId2, rec.fotoNombre2, rec.fotoRuta2] = await foto('2', '-E28'); }
     await DB.put('readings', rec);
     toast('Registro guardado en el dispositivo', 'ok'); nav('#/t/' + encodeURIComponent(t.code));
     if (State.fs && navigator.onLine !== false) syncTrafo(t.code).then(r => { updatePend(); toast(r.ok ? (r.n ? 'Sincronizado con la carpeta' : '') : 'Pendiente de sincronizar: ' + r.motivo, r.ok ? 'ok' : 'warn'); }); else toast('Sin carpeta vinculada: el registro queda pendiente de sincronizar', 'warn');
@@ -783,7 +962,8 @@ async function viewCfg() {
       box.innerHTML = `<div class="kv"><span>Transformador</span><b>${esc(t.code)}</b><span>Circuito</span><b>${esc(t.circuito)}</b><span>Municipio</span><b>${esc(t.municipio)}</b><span>Barrio</span><b>${esc(t.barrio)}</b><span>Dirección</span><b>${esc(t.direccion)}</b><span>Potencia</span><b>${esc(t.potencia)} kVA</b><span>Usuarios</span><b>${p.users.length}</b><span>Fecha lectura original</span><b>${p.users[0]?.fechaInicial ? fmtDate(p.users[0].fechaInicial) : 'SIN FECHA HISTÓRICA'}</b></div>
       ${p.errors.map(x => `<div class="alert warn">✖ ${esc(x)}</div>`).join('')}${p.warnings.map(x => `<div class="alert">⚠ ${esc(x)}</div>`).join('')}
       ${p.incompletas.length ? `<div class="alert">⚠ ${p.incompletas.length} registro(s) incompleto(s): ${p.incompletas.slice(0, 6).map(i => `${i.codigo} (falta ${i.faltan.join(', ')})`).map(esc).join('; ')}${p.incompletas.length > 6 ? '…' : ''}</div>` : ''}
-      <div class="tbl"><table><tr><th>Código</th><th>Nombre</th><th>Medidor</th><th>Marca</th><th>Lect.</th></tr>${p.users.slice(0, 8).map(u => `<tr><td>${esc(u.codigo)}</td><td>${esc(u.nombre)}</td><td>${esc(u.medidor)}</td><td>${esc(u.marca)}</td><td>${u.lecturaInicial ?? ''}</td></tr>`).join('')}</table></div>
+      <div class="small muted">Columnas detectadas: ${Object.entries(p.columnas).map(([k, v]) => `${k.toUpperCase()} → ${v}`).join(' · ')}</div>
+      <div class="tbl"><table><tr><th>Código</th><th>Nombre</th><th>Medidor</th><th>Marca</th><th>Lect.</th><th>Factor</th><th>Ciclo</th><th>AGPE</th></tr>${p.users.slice(0, 8).map(u => `<tr><td>${esc(u.codigo)}</td><td>${esc(u.nombre)}</td><td>${esc(u.medidor)}</td><td>${esc(u.marca)}</td><td>${u.lecturaInicial ?? ''}</td><td>${esc(u.factor ?? '—')}</td><td>${esc(u.ciclo ?? '—')}</td><td>${esc(u.agpe ?? '—')}</td></tr>`).join('')}</table></div>
       <button class="btn primary" id="conf" ${ok ? '' : 'disabled'}>Confirmar importación</button>`;
       if (ok) $('#conf').onclick = async () => { $('#conf').disabled = true; const r = await confirmImport(p); await alertM('Importación', `Estado: <b>${r.status}</b>. Nuevos: ${r.nuevos}, actualizados: ${r.actualizados}.${r.cambios?.length ? '<br>Cambios de medidor/marca:<br>' + r.cambios.map(esc).join('<br>') : ''}<br>${r.carpeta ? 'Original guardado en 01_REPOSITORIO y Excel de medidas creado en 02_MEDIDAS.' : 'Sin carpeta vinculada: el original se copiará al vincularla y volver a importar.'}`); viewCfg(); };
     } catch (err) { box.innerHTML = `<div class="alert warn">${esc(err.message)}</div>`; console.error(err); }
